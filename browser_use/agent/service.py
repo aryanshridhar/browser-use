@@ -70,6 +70,7 @@ from browser_use.telemetry.service import ProductTelemetry
 from browser_use.telemetry.views import AgentTelemetryEvent
 from browser_use.tools.registry.views import ActionModel
 from browser_use.tools.service import Tools
+from browser_use.action_cache import TRACE_FILENAME, ActionCache, ActionCacheGeneric
 from browser_use.utils import (
 	URL_PATTERN,
 	_log_pretty_path,
@@ -549,6 +550,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self.settings.save_conversation_path:
 			self.settings.save_conversation_path = Path(self.settings.save_conversation_path).expanduser().resolve()
 			self.logger.info(f'💬 Saving conversation to {_log_pretty_path(self.settings.save_conversation_path)}')
+		self._action_cache: ActionCacheGeneric | None = None
 
 		# Initialize download tracking
 		assert self.browser_session is not None, 'BrowserSession is not set up'
@@ -1102,7 +1104,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self.state.last_model_output is None:
 			raise ValueError('No model output to execute actions from')
 
-		result = await self.multi_act(self.state.last_model_output.action)
+		result = await self.multi_act(self.state.last_model_output.action, cache=True)
 		self.state.last_result = result
 
 	async def _post_process(self) -> None:
@@ -2359,8 +2361,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 	@observe_debug(ignore_input=True, ignore_output=True)
 	@time_execution_async('--multi_act')
-	async def multi_act(self, actions: list[ActionModel]) -> list[ActionResult]:
-		"""Execute multiple actions"""
+	async def multi_act(self, actions: list[ActionModel], *, cache: bool = False) -> list[ActionResult]:
+		"""Execute multiple actions.
+
+		``cache=True`` records successful actions on ``self._action_cache``.
+		"""
 		results: list[ActionResult] = []
 		time_elapsed = 0
 		total_actions = len(actions)
@@ -2380,6 +2385,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			self.logger.error(f'Error getting cached selector map: {e}')
 			cached_selector_map = {}
 			cached_element_hashes = set()
+
+		if cache and self._action_cache is None:
+			debug_dir = Path(self.settings.save_conversation_path) if self.settings.save_conversation_path else Path('/tmp')
+			self._action_cache = ActionCache(debug_dir / TRACE_FILENAME)
+		action_cache = self._action_cache if cache else None
 
 		for i, action in enumerate(actions):
 			if i > 0:
@@ -2405,6 +2415,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 				time_start = time.time()
 
+				cached_action = None
+				if action_cache is not None:
+					action_index = action.get_index()
+					cached_action = await action_cache.begin(
+						action_name,
+						action_data.get(action_name) or {},
+						cached_selector_map.get(action_index) if action_index is not None else None,
+						self.browser_session,
+						self.state.last_model_output.next_goal if self.state.last_model_output else None,
+					)
+
 				result = await self.tools.act(
 					action=action,
 					browser_session=self.browser_session,
@@ -2416,6 +2437,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 				time_end = time.time()
 				time_elapsed = time_end - time_start
+
+				if action_cache is not None and cached_action is not None:
+					action_cache.end(cached_action, result.error, int(time_elapsed * 1000))
 
 				if result.error:
 					await self._demo_mode_log(
